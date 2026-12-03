@@ -1856,10 +1856,26 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
-            LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
-            ret = GGML_STATUS_ALLOC_FAILED;
-            return nullptr;
+        static const bool unified_cpu_decode = []() {
+            const char * e = std::getenv("LLAMA_UNIFIED_CPU_DECODE");
+            return e != nullptr && e[0] == '1';
+        }();
+        if (unified_cpu_decode && ubatch.n_tokens == 1 && backend_cpu != nullptr) {
+            static thread_local ggml_gallocr_t unified_cpu_gallocr = nullptr;
+            if (!unified_cpu_gallocr) {
+                unified_cpu_gallocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_cpu));
+            }
+            if (!ggml_gallocr_alloc_graph(unified_cpu_gallocr, gf)) {
+                LLAMA_LOG_ERROR("%s: failed to allocate unified CPU decode graph\n", __func__);
+                ret = GGML_STATUS_ALLOC_FAILED;
+                return nullptr;
+            }
+        } else {
+            if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+                LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+                ret = GGML_STATUS_ALLOC_FAILED;
+                return nullptr;
+            }
         }
 
         gf_res_prev_active = res;
@@ -1995,6 +2011,9 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     // extract logits
     if (logits.data && t_logits) {
         ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+        if (!backend_res && backend_cpu) {
+            backend_res = backend_cpu;
+        }
         GGML_ASSERT(backend_res != nullptr);
         GGML_ASSERT(logits.data != nullptr);
 
@@ -2440,6 +2459,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // extract logits
         if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+            if (!backend_res && backend_cpu) {
+                backend_res = backend_cpu;
+            }
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
 
@@ -3165,6 +3187,24 @@ ggml_status llama_context::graph_compute(
     }
 
     copy_experts.reset();
+
+    static const bool unified_cpu_decode = []() {
+        const char * e = std::getenv("LLAMA_UNIFIED_CPU_DECODE");
+        return e != nullptr && e[0] == '1';
+    }();
+    static thread_local bool unified_prev_htp = true;
+    if (unified_cpu_decode && !batched && backend_cpu != nullptr) {
+        if (unified_prev_htp) {
+            ggml_backend_sched_synchronize(sched.get());
+            unified_prev_htp = false;
+        }
+        auto status = ggml_backend_graph_compute(backend_cpu, gf);
+        if (status != GGML_STATUS_SUCCESS) {
+            LLAMA_LOG_ERROR("%s: unified CPU decode graph_compute failed with error %d\n", __func__, status);
+        }
+        return status;
+    }
+    unified_prev_htp = true;
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {

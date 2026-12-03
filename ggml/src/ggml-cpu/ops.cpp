@@ -5538,6 +5538,18 @@ static void ggml_compute_forward_get_rows_f32(
     const int ir0 = dr*ith;
     const int ir1 = MIN(ir0 + dr, nr);
 
+    // fast path for 1D indices (e.g. Inkling2 attn_rel_bias gather & token_embd)
+    if (ne11 == 1 && ne12 == 1 && nb10 == sizeof(int32_t) && nb00 == sizeof(float)) {
+        const int32_t * idxs = (const int32_t *) src1->data;
+        const size_t row_bytes = (size_t) nc * sizeof(float);
+        for (int64_t i = ir0; i < ir1; ++i) {
+            const int64_t i01 = idxs[i];
+            GGML_ASSERT(i01 >= 0 && i01 < ne01);
+            memcpy((char *) dst->data + i * nb1, (const char *) src0->data + i01 * nb01, row_bytes);
+        }
+        return;
+    }
+
     for (int64_t i = ir0; i < ir1; ++i) {
         const int64_t i12 = i/(ne11*ne10);
         const int64_t i11 = (i - i12*ne11*ne10)/ne10;

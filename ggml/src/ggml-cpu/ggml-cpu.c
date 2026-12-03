@@ -1338,12 +1338,18 @@ static void ggml_compute_forward_mul_mat_scale(
     }
 }
 
+#include "htp-tiled-cpu.h"
+
 void ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
 
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
+
+    if (ggml_cpu_is_htp_tiled_tensor(src0) && ggml_compute_forward_mul_mat_htp_tiled(params, dst)) {
+        return;
+    }
 
     const int32_t hint = ggml_get_op_params_i32(dst, 1);
     if (hint == GGML_HINT_SRC0_IS_HADAMARD && !params->use_ref) {
@@ -1697,6 +1703,10 @@ static void ggml_compute_forward_mul_mat_id(
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
     const struct ggml_tensor * ids = dst->src[2];
+
+    if (ggml_cpu_is_htp_tiled_tensor(src0) && ggml_compute_forward_mul_mat_id_htp_tiled(params, dst)) {
+        return;
+    }
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
