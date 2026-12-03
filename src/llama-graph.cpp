@@ -3247,6 +3247,43 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             v = ggml_cast(ctx0, v, GGML_TYPE_F16);
         }
 
+        // Optional bias-into-mask folding so backends without FLASH_ATTN_EXT src[5] bias
+        // support (e.g. Hexagon HTP) can still execute fused VTCM Flash Attention via 3D F16 mask.
+        static const bool fa_fold_bias = []() {
+            const char * e = std::getenv("LLAMA_FA_FOLD_BIAS");
+            return e != nullptr && e[0] == '1';
+        }();
+        if (fa_fold_bias && bias && kq_mask) {
+            ggml_tensor * bias_dense = bias;
+            const bool bias_already_dense =
+                (bias->ne[0] == kq_mask->ne[0] && bias->ne[1] == q->ne[1] &&
+                 bias->ne[2] == q->ne[2] && bias->ne[3] == n_stream);
+            if (bias_idxs && !bias_already_dense) {
+                ggml_tensor * bias_table = ggml_cont(ctx0, ggml_permute(ctx0, bias, 1, 0, 2, 3));
+                bias_dense = ggml_get_rows(ctx0, bias_table, bias_idxs);
+                bias_dense = ggml_reshape_4d(ctx0, bias_dense, q->ne[2], bias_idxs->ne[0], q->ne[1], n_stream);
+                // Convert contiguous F32 -> F16 BEFORE permuting so Hexagon keeps both CPY and CONT on-device.
+                if (bias_dense->type != kq_mask->type) {
+                    ggml_tensor * bias_f16 = ggml_new_tensor_4d(ctx0, kq_mask->type,
+                            bias_dense->ne[0], bias_dense->ne[1], bias_dense->ne[2], bias_dense->ne[3]);
+                    bias_dense = ggml_cpy(ctx0, bias_dense, bias_f16);
+                }
+                bias_dense = ggml_cont(ctx0, ggml_permute(ctx0, bias_dense, 2, 0, 1, 3));
+            } else if (bias_dense->type != kq_mask->type) {
+                ggml_tensor * bias_f16 = ggml_new_tensor_4d(ctx0, kq_mask->type,
+                        bias_dense->ne[0], bias_dense->ne[1], bias_dense->ne[2], bias_dense->ne[3]);
+                bias_dense = ggml_cpy(ctx0, bias_dense, bias_f16);
+            }
+            ggml_tensor * mask_slice = kq_mask;
+            if (kq_mask->ne[1] != q->ne[1]) {
+                mask_slice = ggml_view_4d(ctx0, kq_mask, kq_mask->ne[0], q->ne[1], kq_mask->ne[2], kq_mask->ne[3],
+                                          kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], 0);
+            }
+            kq_mask = ggml_add(ctx0, bias_dense, mask_slice);
+            bias = nullptr;
+            bias_idxs = nullptr;
+        }
+
         if (kv_rows) {
             cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, hparams.f_max_alibi_bias,
                                            hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);

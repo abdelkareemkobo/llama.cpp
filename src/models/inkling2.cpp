@@ -373,10 +373,48 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
 
-        ggml_tensor * bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+        static const bool fa_fold_bias = []() {
+            const char * e = std::getenv("LLAMA_FA_FOLD_BIAS");
+            return e != nullptr && e[0] == '1';
+        }();
+        if (!zero_rel_row) {
+            zero_rel_row = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_relative, 1), 0.0f);
+        }
+        ggml_tensor * rel_bias_padded = ggml_concat(ctx0, layer.attn_rel_bias, zero_rel_row, 1);
 
-        // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
-        bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+        ggml_tensor * bias_idxs = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
+        ggml_tensor * bias = nullptr;
+        if (fa_fold_bias && bias_idxs && n_tokens == 1 && bias_idxs->ne[1] == 1 && bias_idxs->ne[2] == 1 &&
+            bias_idxs->ne[0] <= layer.attn_rel_bias->ne[1]) {
+            // Decode fast path: gather [n_relative, n_kv] rows BEFORE multiplying by Rcur,
+            // avoiding 1025-row matmul and both permute+cont transposes in build_attn_mha.
+            ggml_tensor * rel_gathered = ggml_get_rows(ctx0, rel_bias_padded, ggml_reshape_1d(ctx0, bias_idxs, bias_idxs->ne[0]));
+            bias = ggml_mul_mat(ctx0, rel_gathered, Rcur); // [n_kv, n_head, 1]
+            bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, 1));
+            bias = ggml_reshape_4d(ctx0, bias, bias_idxs->ne[0], 1, n_head, 1);
+        } else if (fa_fold_bias && n_tokens > 1 && hparams.n_relative == 16) {
+            // Prefill fast path: zero-pad K from 16 -> 32 so Hexagon HMX (which requires K % 32 == 0)
+            // executes attn_rel_bias on systolic HMX instead of falling back to slow hvx-flat.
+            if (!zero_rel_k16) {
+                zero_rel_k16 = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 16, rel_bias_padded->ne[1]), 0.0f);
+            }
+            const int64_t r_cols = n_head * n_tokens;
+            ggml_tensor *& zr = zero_r_k16[r_cols];
+            if (!zr) {
+                zr = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 16, r_cols), 0.0f);
+            }
+            ggml_tensor * rel_32 = ggml_concat(ctx0, rel_bias_padded, zero_rel_k16, 0);
+            ggml_tensor * r_flat = ggml_reshape_2d(ctx0, Rcur, 16, r_cols);
+            ggml_tensor * r_32   = ggml_concat(ctx0, r_flat, zr, 0);
+            bias = ggml_mul_mat(ctx0, rel_32, r_32);
+            bias = ggml_reshape_3d(ctx0, bias, rel_bias_padded->ne[1], n_head, n_tokens);
+            // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
+            bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+        } else {
+            bias = ggml_mul_mat(ctx0, rel_bias_padded, Rcur);
+            // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
+            bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+        }
 
         // one zero tensor per head count for the whole graph
         ggml_tensor *& zero = zero_sinks[n_head];

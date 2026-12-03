@@ -2720,6 +2720,9 @@ struct llama_model_inkling2 : public llama_model_base {
         std::map<std::vector<ggml_tensor *>, ggml_tensor *> mix_stacks;
 
         std::map<int64_t, ggml_tensor *> zero_sinks; // by head count
+        ggml_tensor * zero_rel_row = nullptr;        // [n_relative, 1] zero row for attn_rel_bias concat
+        ggml_tensor * zero_rel_k16 = nullptr;        // [16, 1025] zero pad for HMX K=32 alignment
+        std::map<int64_t, ggml_tensor *> zero_r_k16; // [16, n_head*n_tokens] zero pad for HMX K=32 alignment
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
